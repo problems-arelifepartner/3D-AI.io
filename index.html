@@ -23,6 +23,8 @@ button:active{background:var(--dim)}
 #menu[hidden]{display:none}
 #bin{position:fixed;z-index:2;top:calc(10px + env(safe-area-inset-top,0px));right:10px;width:76px;height:76px;font-size:36px;padding:0}
 #bin.over{background:#a3342c;transform:scale(1.2)}
+#edit{position:fixed;z-index:2;left:0;right:0;bottom:calc(122px + env(safe-area-inset-bottom,0px));display:flex;gap:6px;overflow-x:auto;padding:0 10px}
+#edit button{flex:0 0 auto;padding:8px 12px}
 </style>
 </head>
 <body>
@@ -36,8 +38,11 @@ button:active{background:var(--dim)}
  <button data-object="device">Electromagnetic device</button>
 </div>
 <header>
- <div><button id="objects" aria-expanded="false" aria-controls="menu">Objects</button><h1>Holo Workshop</h1><p id="status">Tap Start camera. Your fingertip is the pointer. Pinch a part to drag it, pinch empty space to rotate, pinch a button to press it.</p></div>
+ <div><button id="objects" aria-expanded="false" aria-controls="menu">Objects</button><h1>Holo Workshop</h1><p id="status">Tap Start camera. Your fingertip is the pointer. Pinch a part to move and twist it. Move or twist an open hand to turn the model. Pinch with both hands to zoom, turn and shift. Show two open palms to separate, two fists to rebuild. Make a fist, then throw it open to bin the selected part.</p></div>
 </header>
+<div id="edit">
+ <button id="mode">Separate: burst</button><button id="color">Colour</button><button id="grow">Bigger</button><button id="shrink">Smaller</button><button id="spin">Turn</button><button id="copy">Copy</button><button id="del">Delete</button><button id="reset">Reset part</button><button id="save">Save .glb</button>
+</div>
 <nav>
  <button id="start">Start camera</button>
  <button id="apart">Take apart</button>
@@ -63,8 +68,11 @@ const stage=new THREE.Group();scene.add(stage);
 function resize(){renderer.setSize(innerWidth,innerHeight);camera.aspect=innerWidth/innerHeight;camera.position.z=camera.aspect<1?8.5:6;camera.updateProjectionMatrix()}
 addEventListener('resize',resize);resize();
 
-let parts=[], removed=[], target=0, amount=0, resetting=false;
-function rebuild(){target=0;resetting=true;while(removed.length)removed.pop().m.visible=true}
+let parts=[], removed=[], target=0, amount=0, resetting=false, sel=null;
+function resetPart(p){p.off.set(0,0,0);p.m.quaternion.copy(p.q);p.m.scale.copy(p.s)}
+function rebuild(){target=0;resetting=true;while(removed.length)removed.pop().m.visible=true;
+  parts.forEach(p=>{p.m.quaternion.copy(p.q);p.m.scale.copy(p.s)});
+  stage.position.set(0,0,0);stage.rotation.set(0,0,0);stage.scale.setScalar(1)}
 function load(obj){
   stage.clear();target=amount=0;parts=[];removed.length=0;
   const box=new THREE.Box3().setFromObject(obj), size=box.getSize(new THREE.Vector3());
@@ -72,13 +80,24 @@ function load(obj){
   const s=3/Math.max(size.x,size.y,size.z);
   wrap.scale.setScalar(s);wrap.position.copy(box.getCenter(new THREE.Vector3())).multiplyScalar(-s);
   stage.rotation.set(0,0,0);stage.scale.setScalar(1);stage.add(wrap);stage.updateMatrixWorld(true);
-  obj.traverse(m=>{
-    if(!m.isMesh)return;
+  sel=null;stage.position.set(0,0,0);
+  const meshes=[];obj.traverse(m=>{if(m.isMesh)meshes.push(m)});
+  for(const m of meshes){
+    if(m.isSkinnedMesh)continue;
+    m.geometry.computeBoundingBox();const mid=m.geometry.boundingBox.getCenter(new THREE.Vector3());
+    if(mid.length()<1e-6)continue;
+    m.geometry=m.geometry.clone().translate(-mid.x,-mid.y,-mid.z);
+    m.children.forEach(k=>k.position.sub(mid));
+    m.position.add(mid.multiply(m.scale).applyQuaternion(m.quaternion));
+  }
+  stage.updateMatrixWorld(true);
+  meshes.forEach(m=>{
     const c=new THREE.Box3().setFromObject(m).getCenter(new THREE.Vector3());
     const end=m.getWorldPosition(new THREE.Vector3()).addScaledVector(c,.9);
     end.z+=c.length()<.05?1:0;
     const own=m.userData.apart; // a part can name its own exploded position
-    parts.push({m,off:new THREE.Vector3(),home:m.position.clone(),out:own?.isVector3?own.clone():m.parent.worldToLocal(end)});
+    const out=own?.isVector3?own.clone():m.parent.worldToLocal(end);
+    parts.push({m,c,off:new THREE.Vector3(),home:m.position.clone(),out,burst:out.clone(),q:m.quaternion.clone(),s:m.scale.clone()});
   });
 }
 
@@ -137,7 +156,7 @@ $('menu').onclick=e=>{
   say(`${e.target.textContent}: ${parts.length} parts.`);
 };
 
-$('apart').onclick=()=>{target=1;if(parts.length<2)say('This model is one solid mesh, so it has no parts to separate.')};
+$('apart').onclick=()=>{resetting=false;target=1;if(parts.length<2)say('This model is one solid mesh, so it has no parts to separate.')};
 $('build').onclick=rebuild;
 $('file').onchange=e=>{
   const f=e.target.files[0];if(!f)return;
@@ -145,10 +164,55 @@ $('file').onchange=e=>{
   new GLTFLoader().load(url,g=>{load(g.scene);say(`Loaded ${f.name}: ${parts.length} part(s).`);URL.revokeObjectURL(url)},undefined,()=>say('Could not open that file. Use an uncompressed .glb.'));
 };
 
-let drag;
-$('view').onpointerdown=e=>drag=[e.clientX,e.clientY];
-addEventListener('pointerup',()=>drag=null);
-addEventListener('pointermove',e=>{if(!drag)return;stage.rotation.y+=(e.clientX-drag[0])*.01;stage.rotation.x+=(e.clientY-drag[1])*.01;drag=[e.clientX,e.clientY]});
+let touching=false;
+$('view').onpointerdown=e=>{touching=true;release();press({x:e.clientX,y:e.clientY})};
+addEventListener('pointermove',e=>{if(touching&&grab)move({x:e.clientX,y:e.clientY})});
+for(const t of ['pointerup','pointercancel'])addEventListener(t,()=>{if(touching){touching=false;release()}});
+const zoom=f=>stage.scale.setScalar(THREE.MathUtils.clamp(stage.scale.x*f,.3,3));
+$('view').onwheel=e=>zoom(e.deltaY<0?1.1:1/1.1);
+const X=new THREE.Vector3(1,0,0),Y=new THREE.Vector3(0,1,0),Z=new THREE.Vector3(0,0,1);
+function turnPart(m,axis,a){
+  const P=m.parent.getWorldQuaternion(new THREE.Quaternion()),R=new THREE.Quaternion().setFromAxisAngle(axis,a);
+  m.quaternion.premultiply(P.clone().invert().multiply(R).multiply(P));
+}
+function turnModel(dx,dy,roll){stage.rotateOnWorldAxis(Y,dx*.012);stage.rotateOnWorldAxis(X,dy*.012);stage.rotateOnWorldAxis(Z,-roll)}
+const wrapAngle=a=>Math.atan2(Math.sin(a),Math.cos(a));
+
+const marker=new THREE.BoxHelper(stage,0xffb547);marker.visible=false;scene.add(marker);
+const edit=fn=>()=>{if(!sel||!sel.m.visible)return say('Pinch or tap a part first.');resetting=false;fn(sel)};
+$('color').onclick=edit(p=>{p.m.material=[p.m.material].flat()[0].clone();p.m.material.vertexColors=false;p.m.material.map=null;p.m.material.color?.setHSL(Math.random(),.75,.55);p.m.material.needsUpdate=true});
+$('grow').onclick=edit(p=>p.m.scale.multiplyScalar(1.2));
+$('shrink').onclick=edit(p=>p.m.scale.multiplyScalar(1/1.2));
+$('spin').onclick=edit(p=>turnPart(p.m,Y,Math.PI/4));
+$('reset').onclick=edit(resetPart);
+$('del').onclick=edit(p=>{p.m.visible=false;removed.push(p);sel=null;say('Part removed. Tap the bin to restore it.')});
+$('copy').onclick=edit(p=>{
+  const m=p.m.clone(false);p.m.parent.add(m);
+  const off=p.off.clone().add(p.m.parent.worldToLocal(new THREE.Vector3(.35,.35,0)).sub(p.m.parent.worldToLocal(new THREE.Vector3())));
+  parts.push(sel={...p,m,off,home:p.home.clone(),out:p.out.clone()});say('Part copied.');
+});
+const MODES=['burst','layers','grid'];let mode=0;
+function separate(){
+  const name=MODES[mode],cols=Math.ceil(Math.sqrt(parts.length)),gap=4/cols;
+  if(name==='grid')stage.rotation.set(0,0,0);
+  stage.updateMatrixWorld(true);
+  const order=[...parts].sort((a,b)=>a.c.y-b.c.y);
+  order.forEach((p,i)=>{
+    p.off.set(0,0,0);
+    if(name==='burst'){p.out.copy(p.burst);return}
+    const t=name==='layers'?new THREE.Vector3(p.c.x,p.c.y*2.2,p.c.z):new THREE.Vector3((i%cols-(cols-1)/2)*gap,(Math.floor(i/cols)-(cols-1)/2)*gap,0);
+    p.out.copy(p.m.parent.worldToLocal(stage.localToWorld(t)));
+  });
+  resetting=false;amount=0;target=1;
+}
+$('mode').onclick=()=>{mode=(mode+1)%MODES.length;$('mode').textContent='Separate: '+MODES[mode];separate()};
+$('save').onclick=async()=>{
+  const {GLTFExporter}=await import('three/addons/exporters/GLTFExporter.js');
+  new GLTFExporter().parse(stage,data=>{
+    const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([data]));a.download='my_model.glb';a.click();
+    setTimeout(()=>URL.revokeObjectURL(a.href),10000);say('Saved my_model.glb.');
+  },()=>say('Could not save this model.'),{binary:true,onlyVisible:true});
+};
 
 const video=$('cam');let stream, facing='user', hands, lastSpread, pose='', held=0;
 async function openCamera(){
@@ -251,10 +315,17 @@ function press(c){
   const button=document.elementFromPoint(c.x,c.y)?.closest('button');
   if(button){button.click();grab={type:'button'};return}
   aim(c);
-  const hit=ray.intersectObjects(parts.filter(p=>p.m.visible).map(p=>p.m),false)[0];
+  const shown=parts.filter(p=>p.m.visible).map(p=>p.m);
+  let hit=ray.intersectObjects(shown,false)[0];
+  if(!hit){let best=28;for(const m of shown){
+    const w=m.getWorldPosition(new THREE.Vector3()),n=w.clone().project(camera);
+    const d=Math.hypot((n.x+1)/2*innerWidth-c.x,(1-n.y)/2*innerHeight-c.y);
+    if(d<best){best=d;hit={object:m,point:w}}
+  }}
   if(!hit){grab={type:'rotate',last:c};return}
   resetting=false;
   plane.setFromNormalAndCoplanarPoint(camera.getWorldDirection(new THREE.Vector3()),hit.point);
+  sel=parts.find(p=>p.m===hit.object);
   grab={type:'part',part:parts.find(p=>p.m===hit.object),last:hit.point.clone()};
 }
 function overBin(c){const r=$('bin').getBoundingClientRect();return c.x>r.left-30&&c.y<r.bottom+30}
@@ -268,7 +339,7 @@ function restore(){
 }
 $('bin').onclick=restore;
 function move(c){
-  if(grab.type==='rotate'){stage.rotation.y+=(c.x-grab.last.x)*.012;stage.rotation.x+=(c.y-grab.last.y)*.012;grab.last=c}
+  if(grab.type==='rotate'){turnModel(c.x-grab.last.x,c.y-grab.last.y,0);grab.last=c}
   if(grab.type!=='part')return;
   grab.at=c;$('bin').classList.toggle('over',overBin(c));
   aim(c);
@@ -293,26 +364,78 @@ function draw(list){
   hud.beginPath();hud.arc(cursor.x,cursor.y,grab?9:18,0,7);grab?hud.fill():hud.stroke();
   hud.font='14px system-ui';hud.fillText(pose,cursor.x+22,cursor.y+5);
 }
+let two=null, palm=null, wrist=null, crumpled=0, fistFrames=0, trail=[];
+// crumple (fist) then throw (hand opens while moving) bins the selected part
+function thrown(h){
+  const now=performance.now();
+  trail=trail.filter(q=>now-q.t<500);trail.push({...h,t:now});
+  fistFrames=pose==='fist'?fistFrames+1:0;
+  if(fistFrames>=3)crumpled=now;
+  if(pose!=='open'||now-crumpled>900)return false;
+  if(!trail.some(q=>Math.hypot(h.x-q.x,h.y-q.y)>q.size*1.2||h.size>q.size*1.35))return false;
+  crumpled=0;trail=[];
+  if(sel?.m.visible){$('del').click();say('Thrown in the trash. Tap the bin to restore it.')}
+  else say('Pinch a part first, then crumple and throw it.');
+  return true;
+}
+function palmOf(h){const a=toScreen(h[0]),b=toScreen(h[9]);return {x:b.x,y:b.y,angle:Math.atan2(b.y-a.y,b.x-a.x),size:Math.hypot(b.x-a.x,b.y-a.y)}}
 function gesture(list){
+  if(touching)return draw(list);
   const poses=list.map(h=>read(h,!!grab));
-  if(poses.filter(q=>q==='pinch').length===2){
-    const d=dist(list[0][8],list[1][8]);
-    if(lastSpread)stage.scale.setScalar(THREE.MathUtils.clamp(stage.scale.x*d/lastSpread,.4,2.5));
-    lastSpread=d;grab=null;$('bin').classList.remove('over');pose='zoom';draw(list);return;
+  if(list.length===2){
+    release();palm=wrist=null;cursor=null;
+    const both=q=>poses.every(x=>x===q);
+    if(both('pinch')){
+      const [a,b]=list.map(h=>toScreen(h[8])).sort((m,n)=>m.x-n.x);
+      const now={d:Math.hypot(b.x-a.x,b.y-a.y),a:Math.atan2(b.y-a.y,b.x-a.x),x:(a.x+b.x)/2,y:(a.y+b.y)/2};
+      if(two){
+        zoom(now.d/two.d);stage.rotateOnWorldAxis(Z,-wrapAngle(now.a-two.a));
+        const unit=2*camera.position.z*Math.tan(camera.fov*Math.PI/360)/innerHeight;
+        stage.position.x+=(now.x-two.x)*unit;stage.position.y-=(now.y-two.y)*unit;
+      }
+      two=now;pose='zoom and turn';held=0;
+    }else{
+      two=null;
+      const next=both('open')?'separate':both('fist')?'rebuild':'';
+      held=next&&next===pose?held+1:0;pose=next;
+      if(held===12&&next==='separate'){separate();say('Separating parts.')}
+      if(held===12&&next==='rebuild'){rebuild();say('Rebuilding.')}
+    }
+    return draw(list);
   }
-  lastSpread=null;
-  const now=poses[0]||'';
-  held=now===pose?held+1:0;pose=now;
-  if(list[0]){
-    const a=toScreen(list[0][4]),b=toScreen(list[0][8]),t={x:(a.x+b.x)/2,y:(a.y+b.y)/2};
-    const k=cursor?THREE.MathUtils.clamp(Math.hypot(t.x-cursor.x,t.y-cursor.y)/50,.3,1):1;
-    cursor=cursor?{x:cursor.x+(t.x-cursor.x)*k,y:cursor.y+(t.y-cursor.y)*k}:t;
-  }else cursor=null;
-  if(now==='pinch')grab?move(cursor):press(cursor);
-  else release();
-  // hold an open palm or fist for about a second
-  if(held===12&&now==='open'){$('apart').click();say('Open palm: taking apart.')}
-  if(held===12&&now==='fist'){rebuild();say('Fist: rebuilding.')}
+  two=null;pose=poses[0]||'';held=0;
+  if(!list[0]){fistFrames=0}
+  if(!list[0]){cursor=null;palm=wrist=null;release();return draw(list)}
+  const a=toScreen(list[0][4]),b=toScreen(list[0][8]),t={x:(a.x+b.x)/2,y:(a.y+b.y)/2};
+  const k=cursor?THREE.MathUtils.clamp(Math.hypot(t.x-cursor.x,t.y-cursor.y)/50,.3,1):1;
+  cursor=cursor?{x:cursor.x+(t.x-cursor.x)*k,y:cursor.y+(t.y-cursor.y)*k}:t;
+  const h=palmOf(list[0]);
+  if(pose==='pinch'){
+    palm=null;grab?move(cursor):press(cursor);
+    if(grab?.type!=='button'&&grab){
+      if(wrist){
+        const roll=wrapAngle(h.angle-wrist.angle);
+        if(Math.abs(roll)>.02){grab.type==='part'?turnPart(grab.part.m,Z,-roll):turnModel(0,0,roll)}
+        const depth=h.size/wrist.size-1; // hand nearer pulls the part nearer
+        if(grab.type==='part'&&Math.abs(depth)>.03){
+          const p=grab.part.m.parent,step=new THREE.Vector3(0,0,depth*2);
+          grab.part.off.add(p.worldToLocal(step.clone()).sub(p.worldToLocal(new THREE.Vector3())));
+          plane.constant-=plane.normal.dot(step);grab.last.add(step);
+        }
+      }
+      wrist=h;
+    }
+  }else{
+    release();wrist=null;
+    const threw=thrown(h);
+    if(pose==='open'&&!threw&&performance.now()-crumpled>900){
+      if(palm){
+        const dx=h.x-palm.x,dy=h.y-palm.y,roll=wrapAngle(h.angle-palm.angle),still=Math.hypot(dx,dy)<3;
+        turnModel(still?0:dx,still?0:dy,Math.abs(roll)<.02?0:roll);
+      }
+      palm=h;
+    }else palm=null;
+  }
   draw(list);
 }
 
@@ -411,6 +534,7 @@ renderer.setAnimationLoop(()=>{
   if(hands&&video.readyState>=2&&video.currentTime!==seen&&hands.ready()){seen=video.currentTime;hands.send()}
   amount+=(target-amount)*.08;
   for(const p of parts){if(resetting)p.off.multiplyScalar(.9);p.m.position.lerpVectors(p.home,p.out,amount).add(p.off)}
+  marker.visible=!!sel&&sel.m.visible;if(marker.visible)marker.setFromObject(sel.m);
   renderer.render(scene,camera);
 });
 </script>
