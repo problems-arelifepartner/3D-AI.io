@@ -11,19 +11,22 @@ html,body{height:100%;overflow:hidden;background:radial-gradient(circle at 50% 4
 canvas#view{position:fixed;inset:0;touch-action:none}
 header{position:fixed;top:env(safe-area-inset-top,0);left:0;right:0;padding:14px;display:flex;justify-content:space-between;gap:12px;pointer-events:none}
 h1{font-size:18px;font-weight:300}
-#status{color:var(--core);margin-top:4px;max-width:90vw}
+#status{color:var(--core);margin-top:4px;max-width:calc(100vw - 130px)}
 video{position:fixed;inset:0;width:100%;height:100%;object-fit:cover;opacity:.45}
 #hud{position:fixed;inset:0;width:100%;height:100%;pointer-events:none}
 video.mirror{transform:scaleX(-1)}
 nav{position:fixed;bottom:0;left:0;right:0;display:grid;grid-template-columns:repeat(4,1fr);gap:8px;padding:10px 10px calc(10px + env(safe-area-inset-bottom,0px))}
 button,label{font:inherit;color:var(--holo);background:#04121ccc;border:1px solid var(--dim);border-radius:4px;padding:11px 4px;text-align:center}
 button:active{background:var(--dim)}
+#bin{position:fixed;z-index:2;top:calc(10px + env(safe-area-inset-top,0px));right:10px;width:76px;height:76px;font-size:36px;padding:0}
+#bin.over{background:#a3342c;transform:scale(1.2)}
 </style>
 </head>
 <body>
 <video id="cam" autoplay playsinline muted></video>
 <canvas id="view"></canvas>
 <canvas id="hud"></canvas>
+<button id="bin" aria-label="Trash bin. Tap to restore the last removed part">🗑️</button>
 <header>
  <div><h1>Holo Workshop</h1><p id="status">Tap Start camera. Your fingertip is the pointer. Pinch a part to drag it, pinch empty space to rotate, pinch a button to press it.</p></div>
 </header>
@@ -52,10 +55,10 @@ const stage=new THREE.Group();scene.add(stage);
 function resize(){renderer.setSize(innerWidth,innerHeight);camera.aspect=innerWidth/innerHeight;camera.position.z=camera.aspect<1?8.5:6;camera.updateProjectionMatrix()}
 addEventListener('resize',resize);resize();
 
-let parts=[], target=0, amount=0, resetting=false;
+let parts=[], removed=[], target=0, amount=0, resetting=false;
 function rebuild(){target=0;resetting=true}
 function load(obj){
-  stage.clear();target=amount=0;parts=[];
+  stage.clear();target=amount=0;parts=[];removed.length=0;
   const box=new THREE.Box3().setFromObject(obj), size=box.getSize(new THREE.Vector3());
   const wrap=new THREE.Group();wrap.add(obj);
   const s=3/Math.max(size.x,size.y,size.z);
@@ -103,19 +106,62 @@ async function openCamera(){
   }catch{say('Camera blocked. Open this page over https and allow camera access.');return false}
 }
 $('flip').onclick=()=>{facing=facing==='user'?'environment':'user';openCamera()};
+const BASE='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+const MODEL='https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+async function makeModel(base,model){
+  const {FilesetResolver,HandLandmarker}=await import(base+'/vision_bundle.mjs');
+  const files=await FilesetResolver.forVisionTasks(base+'/wasm');
+  const make=delegate=>HandLandmarker.createFromOptions(files,{baseOptions:{delegate,modelAssetPath:model},runningMode:'VIDEO',numHands:2});
+  return make('GPU').catch(()=>make('CPU'));
+}
+// runs inside the background thread
+function workerMain(){
+  let model;
+  self.onmessage=async({data})=>{
+    if(data.base){
+      try{model=await makeModel(data.base,data.model);postMessage({ready:true})}catch(e){postMessage({error:String(e)})}
+      return;
+    }
+    let list=[];
+    try{list=model.detectForVideo(data.frame,data.time).landmarks}finally{data.frame.close();postMessage({list})}
+  };
+}
+let rate=0, frames=0, since=performance.now();
+function result(list){
+  frames++;const now=performance.now();
+  if(now-since>1000){rate=Math.round(frames*1000/(now-since));frames=0;since=now}
+  gesture(list);
+}
+function workerTracker(){
+  return new Promise((ok,fail)=>{
+    const url=URL.createObjectURL(new Blob([`${makeModel}\n(${workerMain})()`],{type:'text/javascript'}));
+    const w=new Worker(url);let free=true;
+    const stop=e=>{clearTimeout(timer);w.terminate();fail(e)};
+    const timer=setTimeout(stop,25000);
+    w.onerror=stop;
+    w.onmessage=({data})=>{
+      if(data.error)return stop(data.error);
+      if(data.ready){clearTimeout(timer);return ok({mode:'background',ready:()=>free,send:async()=>{
+        free=false;
+        try{const frame=await createImageBitmap(video,{resizeWidth:320,resizeHeight:Math.round(320*video.videoHeight/video.videoWidth)});
+          w.postMessage({frame,time:performance.now()},[frame])}catch{free=true}
+      }})}
+      free=true;result(data.list);
+    };
+    w.postMessage({base:BASE,model:MODEL});
+  });
+}
+async function localTracker(){
+  const model=await makeModel(BASE,MODEL);let last=0;
+  return {mode:'main thread',ready:()=>performance.now()-last>50,send:()=>{last=performance.now();result(model.detectForVideo(video,last).landmarks)}};
+}
+let loading=false;
 $('start').onclick=async()=>{
-  if(!await openCamera()||hands)return;
-  say('Loading hand tracking…');
-  try{
-    const base='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
-    const {FilesetResolver,HandLandmarker}=await import(base+'/vision_bundle.mjs');
-    const files=await FilesetResolver.forVisionTasks(base+'/wasm');
-    const make=delegate=>HandLandmarker.createFromOptions(files,{
-      baseOptions:{delegate,modelAssetPath:'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task'},
-      runningMode:'VIDEO',numHands:2});
-    hands=await make('GPU').catch(()=>make('CPU'));
-    say('Show your hand to the camera.');
-  }catch{say('Hand tracking failed to load. Check your connection and tap Start camera again.')}
+  if(!await openCamera()||hands||loading)return;
+  loading=true;say('Loading hand tracking…');
+  try{hands=await workerTracker().catch(localTracker);say('Show your hand to the camera.')}
+  catch{say('Hand tracking failed to load. Check your connection and tap Start camera again.')}
+  loading=false;
 };
 
 $('scan').onclick=async()=>{
@@ -152,15 +198,26 @@ function press(c){
   const button=document.elementFromPoint(c.x,c.y)?.closest('button');
   if(button){button.click();grab={type:'button'};return}
   aim(c);
-  const hit=ray.intersectObjects(parts.map(p=>p.m),false)[0];
+  const hit=ray.intersectObjects(parts.filter(p=>p.m.visible).map(p=>p.m),false)[0];
   if(!hit){grab={type:'rotate',last:c};return}
   resetting=false;
   plane.setFromNormalAndCoplanarPoint(camera.getWorldDirection(new THREE.Vector3()),hit.point);
   grab={type:'part',part:parts.find(p=>p.m===hit.object),last:hit.point.clone()};
 }
+function overBin(c){const r=$('bin').getBoundingClientRect();return c.x>r.left-30&&c.y<r.bottom+30}
+function release(){
+  if(grab?.type==='part'&&grab.at&&overBin(grab.at)){grab.part.m.visible=false;removed.push(grab.part);say('Part removed. Tap the bin to restore it.')}
+  grab=null;$('bin').classList.remove('over');
+}
+function restore(){
+  const p=removed.pop();if(!p)return say('The bin is empty.');
+  p.off.set(0,0,0);p.m.visible=true;say('Part restored.');
+}
+$('bin').onclick=restore;
 function move(c){
   if(grab.type==='rotate'){stage.rotation.y+=(c.x-grab.last.x)*.012;stage.rotation.x+=(c.y-grab.last.y)*.012;grab.last=c}
   if(grab.type!=='part')return;
+  grab.at=c;$('bin').classList.toggle('over',overBin(c));
   aim(c);
   const now=ray.ray.intersectPlane(plane,new THREE.Vector3());if(!now)return;
   const parent=grab.part.m.parent;
@@ -177,6 +234,7 @@ function draw(list){
     }
     q.forEach(pt=>hud.fillRect(pt.x-2,pt.y-2,4,4));
   }
+  hud.font='13px system-ui';hud.fillText(`Tracking ${rate}/s (${hands.mode})`,14,el.height*.72);
   if(!cursor)return;
   hud.strokeStyle=hud.fillStyle='#ffb547';hud.lineWidth=3;
   hud.beginPath();hud.arc(cursor.x,cursor.y,grab?9:18,0,7);grab?hud.fill():hud.stroke();
@@ -187,7 +245,7 @@ function gesture(list){
   if(poses.filter(q=>q==='pinch').length===2){
     const d=dist(list[0][8],list[1][8]);
     if(lastSpread)stage.scale.setScalar(THREE.MathUtils.clamp(stage.scale.x*d/lastSpread,.4,2.5));
-    lastSpread=d;grab=null;pose='zoom';draw(list);return;
+    lastSpread=d;grab=null;$('bin').classList.remove('over');pose='zoom';draw(list);return;
   }
   lastSpread=null;
   const now=poses[0]||'';
@@ -198,29 +256,30 @@ function gesture(list){
     cursor=cursor?{x:cursor.x+(t.x-cursor.x)*k,y:cursor.y+(t.y-cursor.y)*k}:t;
   }else cursor=null;
   if(now==='pinch')grab?move(cursor):press(cursor);
-  else grab=null;
+  else release();
   // hold an open palm or fist for about a second
-  if(held===20&&now==='open'){$('apart').click();say('Open palm: taking apart.')}
-  if(held===20&&now==='fist'){rebuild();say('Fist: rebuilding.')}
+  if(held===12&&now==='open'){$('apart').click();say('Open palm: taking apart.')}
+  if(held===12&&now==='fist'){rebuild();say('Fist: rebuilding.')}
   draw(list);
 }
 
 // Voice assistant: speech in, Gemini or Claude, speech out
 let apiKey='', history=[];
-const RULES='You are Jarvis, the voice assistant inside a 3D workshop app. Be warm, witty and as helpful as any good AI assistant: answer any question, remember what was said, and give design advice about the project. Speech is read aloud, so no markdown; keep it to 1-3 sentences unless asked for detail. If you do not know what the user is building, ask. If the message is [idle], the user has been quiet: offer one short new idea for their project, or a brief friendly check-in. You cannot see the camera. Reply ONLY with JSON: {"say":"spoken reply in the user\'s language","action":"apart|build|left|right|bigger|smaller|reactor|none"}.';
+try{apiKey=localStorage.getItem('jarvisKey')||''}catch{}
+const RULES='You are Jarvis, the voice assistant inside a 3D workshop app. Be warm, witty and as helpful as any good AI assistant: answer any question, remember what was said, and give design advice about the project. Speech is read aloud, so no markdown; keep it to 1-3 sentences unless asked for detail. If you do not know what the user is building, ask. If the message is [idle], the user has been quiet: offer one short new idea for their project, or a brief friendly check-in. You cannot see the camera. Reply ONLY with JSON: {"say":"spoken reply in the user\'s language","action":"apart|build|left|right|bigger|smaller|reactor|restore|none"}.';
 const actions={
   apart:()=>$('apart').click(), build:rebuild,
   left:()=>stage.rotation.y-=.8, right:()=>stage.rotation.y+=.8,
   bigger:()=>stage.scale.setScalar(Math.min(stage.scale.x*1.3,2.5)),
   smaller:()=>stage.scale.setScalar(Math.max(stage.scale.x/1.3,.4)),
-  reactor:demo
+  reactor:demo, restore
 };
-let on=false, rec=null, busy=false, speaking=false, awakeUntil=0, lastActive=Date.now(), guard, current;
+let on=false, rec=null, busy=false, speaking=false, lastActive=Date.now(), guard, current;
 function speak(text){
   speechSynthesis.cancel();clearTimeout(guard);
   speaking=true;rec?.abort();say('Jarvis: '+text);
   const u=current=new SpeechSynthesisUtterance(text);u.lang=navigator.language;
-  const done=()=>{if(u!==current||!speaking)return;clearTimeout(guard);speaking=false;lastActive=Date.now();awakeUntil=lastActive+20000;listen()};
+  const done=()=>{if(u!==current||!speaking)return;clearTimeout(guard);speaking=false;lastActive=Date.now();listen()};
   u.onend=u.onerror=done;guard=setTimeout(done,4000+text.length*100);
   speechSynthesis.speak(u);
 }
@@ -230,7 +289,7 @@ function listen(){
   rec=new Rec();rec.lang=navigator.language;
   rec.onresult=e=>{
     const t=e.results[0][0].transcript;
-    if(/jarvis|ജാർവിസ്/i.test(t)||Date.now()<awakeUntil){say('You: '+t);handle(t)}
+    say('You: '+t);handle(t);
   };
   rec.onerror=e=>{if(e.error==='not-allowed'){power(false);say('Microphone blocked. Allow it and tap Jarvis on again.')}};
   rec.onend=()=>{rec=null;setTimeout(listen,300)};
@@ -247,7 +306,7 @@ function power(state){
 }
 // an idea or check-in after 3 quiet minutes
 setInterval(()=>{if(on&&!busy&&!speaking&&!document.hidden&&Date.now()-lastActive>180000)handle('[idle]')},15000);
-document.addEventListener('visibilitychange',listen);
+document.addEventListener('visibilitychange',()=>{if(on&&!document.hidden){navigator.wakeLock?.request('screen').catch(()=>{});listen()}});
 async function post(url,headers,body){
   const r=await fetch(url,{method:'POST',headers:{'content-type':'application/json',...headers},body:JSON.stringify(body)});
   const d=await r.json();
@@ -277,12 +336,17 @@ async function ask(text){
   actions[reply.action]?.();
   speak(reply.say);
 }
-$('key').onclick=()=>{apiKey=(prompt('Paste your Gemini or Claude API key')||'').trim();if(apiKey)say('Key set. Tap Talk.')};
+$('key').onclick=()=>{apiKey=(prompt('Paste your Gemini or Claude API key')||'').trim();if(!apiKey)return;
+  try{localStorage.setItem('jarvisKey',apiKey)}catch{}
+  if(!on)$('talk').onclick();
+};
+$('start').addEventListener('click',()=>{if(apiKey&&!on)$('talk').onclick()});
 $('talk').onclick=()=>{
   if(on){power(false);return say('Jarvis is off.')}
   if(!(window.SpeechRecognition||window.webkitSpeechRecognition))return say('This browser has no speech recognition. Try Chrome on Android.');
   if(!apiKey)return say('Tap API key first.');
   power(true);
+  navigator.wakeLock?.request('screen').catch(()=>{});
   const h=new Date().getHours(), part=h<12?'morning':h<17?'afternoon':'evening';
   const hello=`Good ${part}. Jarvis here. Have you had your tea? Good to go? And what are we building today?`;
   history=[{role:'user',content:'[start]'},{role:'assistant',content:JSON.stringify({say:hello,action:'none'})}];
@@ -291,7 +355,7 @@ $('talk').onclick=()=>{
 
 let seen=-1;
 renderer.setAnimationLoop(()=>{
-  if(hands&&video.readyState>=2&&video.currentTime!==seen){seen=video.currentTime;gesture(hands.detectForVideo(video,performance.now()).landmarks)}
+  if(hands&&video.readyState>=2&&video.currentTime!==seen&&hands.ready()){seen=video.currentTime;hands.send()}
   amount+=(target-amount)*.08;
   for(const p of parts){if(resetting)p.off.multiplyScalar(.9);p.m.position.lerpVectors(p.home,p.out,amount).add(p.off)}
   renderer.render(scene,camera);
