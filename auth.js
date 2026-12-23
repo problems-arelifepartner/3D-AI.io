@@ -7,10 +7,17 @@ const V='https://www.gstatic.com/firebasejs/10.12.2/';
 const $=id=>document.getElementById(id);
 const note=t=>$('authMsg').textContent=t;
 
+// Secret entry without an account. It is visible to anyone who reads this file.
+let guest=false;
+function secret(){
+  if($('email').value.trim()!=='0000'||$('password').value!=='1111')return false;
+  guest=true;$('gate').hidden=true;return true;
+}
+
 async function start(){
   if(firebaseConfig.apiKey==='PASTE_HERE'){
     note('Sign-in is not set up yet: add your Firebase config in auth.js.');
-    $('skip').hidden=false;$('skip').onclick=()=>$('gate').hidden=true;
+    $('signin').onclick=()=>secret()||note('Wrong ID or password.');
     return;
   }
   const {initializeApp}=await import(V+'firebase-app.js');
@@ -21,12 +28,12 @@ async function start(){
   const run=p=>p.catch(e=>note(e.code?.replace('auth/','').replaceAll('-',' ')||e.message));
   const creds=()=>[$('email').value.trim(),$('password').value];
   $('google').onclick=()=>run(A.signInWithPopup(auth,new A.GoogleAuthProvider()));
-  $('signin').onclick=()=>run(A.signInWithEmailAndPassword(auth,...creds()));
+  $('signin').onclick=()=>secret()||run(A.signInWithEmailAndPassword(auth,...creds()));
   $('signup').onclick=()=>run(A.createUserWithEmailAndPassword(auth,...creds()));
   $('forgot').onclick=()=>run(A.sendPasswordResetEmail(auth,$('email').value.trim()).then(()=>note('If that account exists, a reset email is on its way.')));
   $('signout').onclick=e=>{if(e.isTrusted)run(A.signOut(auth).then(()=>location.reload()))};
   A.onAuthStateChanged(auth,user=>{
-    $('gate').hidden=!!user;
+    $('gate').hidden=guest||!!user;
     window.userId=user?.uid;
     if(user){askConsent(user,F,db);memberNumber(user,F,db).catch(e=>{$('who').textContent='Member number unavailable';console.warn(e)})}
   });
