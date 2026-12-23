@@ -21,6 +21,7 @@ button:active{background:var(--dim)}
 #objects{pointer-events:auto;padding:8px 14px;margin-bottom:8px}
 #menu{position:fixed;z-index:3;top:calc(58px + env(safe-area-inset-top,0px));left:14px;display:grid;gap:6px;min-width:170px}
 #menu[hidden]{display:none}
+#menu{max-height:55vh;overflow-y:auto}
 #bin{position:fixed;z-index:2;top:calc(10px + env(safe-area-inset-top,0px));right:10px;width:76px;height:76px;font-size:36px;padding:0}
 #bin.over{background:#a3342c;transform:scale(1.2)}
 #edit{position:fixed;z-index:2;left:0;right:0;bottom:calc(122px + env(safe-area-inset-bottom,0px));display:flex;gap:6px;overflow-x:auto;padding:0 10px}
@@ -33,6 +34,7 @@ button:active{background:var(--dim)}
 <canvas id="hud"></canvas>
 <button id="bin" aria-label="Trash bin. Tap to restore the last removed part">🗑️</button>
 <div id="menu" hidden>
+ <label>Scan image (AI)<input id="scan" type="file" accept=".png,.jpg,.jpeg,image/png,image/jpeg" hidden></label>
  <button data-object="cell">Power cell</button>
  <button data-object="gyro">Gyro core</button>
  <button data-object="device">Electromagnetic device</button>
@@ -43,7 +45,7 @@ button:active{background:var(--dim)}
  <div><button id="objects" aria-expanded="false" aria-controls="menu">Objects</button><h1>Holo Workshop</h1><p id="status">Tap Start camera. Your fingertip is the pointer. Pinch a part to move and twist it. Move or twist an open hand to turn the model. Pinch with both hands to zoom, turn and shift. Show two open palms to separate, two fists to rebuild. Make a fist, then throw it open to bin the selected part.</p></div>
 </header>
 <div id="edit">
- <button id="holo">Hologram</button> <button id="mode">Separate: burst</button><button id="color">Colour</button><button id="grow">Bigger</button><button id="shrink">Smaller</button><button id="spin">Turn</button><button id="copy">Copy</button><button id="del">Delete</button><button id="reset">Reset part</button><button id="save">Save .glb</button>
+ <button id="rotate">Rotate: off</button> <button id="holo">Hologram</button> <button id="mode">Separate: burst</button><button id="color">Colour</button><button id="grow">Bigger</button><button id="shrink">Smaller</button><button id="spin">Turn</button><button id="copy">Copy</button><button id="del">Delete</button><button id="reset">Reset part</button><button id="save">Save .glb</button>
 </div>
 <nav>
  <button id="start">Start camera</button>
@@ -1128,25 +1130,87 @@ function holoFrame(){
   dress();
   for(const g of rig.children)if(g.userData.speed)g.rotation.y+=g.userData.speed*3;
   motes.rotation.y+=.001;
-  if(!grab&&!cursor&&!touching&&target<1)stage.rotateOnWorldAxis(Y,.0025);
 }
 $('holo').onclick=()=>{
   if(holo)return setHolo(false);
-  setHolo(true);say('Hologram workshop online.');
+  setHolo(true);setRotation('left');say('Hologram workshop online.');
   suit(); // opens on the armoured suit, slightly exploded
 };
 addEventListener('resize',()=>{if(holo)document.body.style.background=`url(${workshop()}) center/cover`});
+
+// Scan an image: Gemini describes the main object as simple solids, which are built into parts
+const SCAN_PROMPT='Find the main object in this image and recreate it as a 3D model made of simple solids. Reply with JSON only: {"name":string,"parts":[{"name":string,"shape":"box"|"sphere"|"cylinder"|"cone"|"torus","position":[x,y,z],"size":[width,height,depth],"rotation":[x,y,z],"color":"#rrggbb"}]}. Y is up, +Z faces the viewer, rotation is in degrees. position is the centre of each solid. Cylinders and cones run along Y before rotation; a torus lies in the XY plane. Fit the whole object within about 3 units, centred on the origin. Use 15 to 80 parts that touch or overlap, matching proportions and colours. If the object is a copyrighted character or a brand mascot, design an original generic object of the same category instead. If there is no clear object, return {"name":"","parts":[]}.';
+const SHAPES={box:()=>new THREE.BoxGeometry(1,1,1),sphere:()=>new THREE.SphereGeometry(.5,24,16),cylinder:()=>new THREE.CylinderGeometry(.5,.5,1,24),
+  cone:()=>new THREE.ConeGeometry(.5,1,24),torus:()=>new THREE.TorusGeometry(.4,.1,12,32).scale(1,1,5)};
+const vec=(a,d)=>[0,1,2].map(i=>THREE.MathUtils.clamp(Number.isFinite(+a?.[i])?+a[i]:d,-360,360));
+function showScanned(spec){
+  const group=new THREE.Group();
+  for(const p of spec.parts.slice(0,120)){
+    const size=vec(p.size,.2).map(v=>THREE.MathUtils.clamp(Math.abs(v),.01,4));
+    const m=new THREE.Mesh((SHAPES[p.shape]||SHAPES.box)().scale(...size),
+      new THREE.MeshStandardMaterial({color:/^#[0-9a-f]{6}$/i.test(p.color)?p.color:'#aab4bc',metalness:.3,roughness:.55}));
+    m.name=String(p.name||'part');m.position.set(...vec(p.position,0));
+    m.rotation.set(...vec(p.rotation,0).map(THREE.MathUtils.degToRad));group.add(m);
+  }
+  load(group);if(holo){resetting=false;target=.3}
+  say(`${spec.name}: ${parts.length} parts.`);
+}
+let scanned=[];
+try{scanned=JSON.parse(localStorage.getItem('scannedObjects'))||[]}catch{}
+function addObjectButton(spec){
+  const b=document.createElement('button');b.textContent=spec.name;
+  b.onclick=e=>{e.stopPropagation();resetting=false;showMenu(false);showScanned(spec)};
+  $('menu').append(b);
+}
+scanned.forEach(addObjectButton);
+let scanning=false;
+$('scan').onchange=async e=>{
+  const file=e.target.files[0];e.target.value='';
+  if(!file||scanning)return;
+  showMenu(false);
+  if(!apiKey)return say('Tap API key and add your Gemini key first, then scan again.');
+  scanning=true;say('Scanning the image…');
+  try{
+    const img=await createImageBitmap(file),k=Math.min(1,1024/Math.max(img.width,img.height));
+    const c=document.createElement('canvas');c.width=img.width*k;c.height=img.height*k;
+    const x=c.getContext('2d');x.fillStyle='#fff';x.fillRect(0,0,c.width,c.height);x.drawImage(img,0,0,c.width,c.height);
+    const r=await fetch('https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent',{method:'POST',
+      headers:{'content-type':'application/json','x-goog-api-key':apiKey},
+      body:JSON.stringify({contents:[{role:'user',parts:[{inlineData:{mimeType:'image/jpeg',data:c.toDataURL('image/jpeg',.9).split(',')[1]}},{text:SCAN_PROMPT}]}],
+        generationConfig:{responseMimeType:'application/json'}})});
+    const d=await r.json();
+    if(!r.ok)throw Error(d.error?.message||r.status);
+    const out=(d.candidates?.[0]?.content?.parts||[]).map(p=>p.text||'').join('');
+    const spec=JSON.parse(out.slice(out.indexOf('{'),out.lastIndexOf('}')+1));
+    if(!spec.parts?.length)return say('No clear object found. Try a photo with one object on a plain background.');
+    spec.name=String(spec.name||'Scanned object').slice(0,40);
+    showScanned(spec);addObjectButton(spec);
+    scanned.push(spec);
+    try{localStorage.setItem('scannedObjects',JSON.stringify(scanned))}catch{}
+  }catch(err){say('Scan failed: '+err.message)}
+  finally{scanning=false}
+};
+
+// Rotate on command: button or voice. Pauses while you are holding something.
+const SPINS={off:null,left:[Y,-1],right:[Y,1],up:[X,-1],down:[X,1],roll:[Z,1]};
+let rotation='off';
+function setRotation(name){rotation=name;$('rotate').textContent='Rotate: '+name}
+$('rotate').onclick=()=>{const n=Object.keys(SPINS);setRotation(n[(n.indexOf(rotation)+1)%n.length])};
+function rotateFrame(){const s=SPINS[rotation];if(s&&!grab&&!touching)stage.rotateOnWorldAxis(s[0],s[1]*.012)}
 
 // Voice assistant: full-duplex Gemini Live API (mic streams while Jarvis speaks)
 let apiKey='';
 try{apiKey=localStorage.getItem('jarvisKey')||''}catch{}
 const LIVE_URL='wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=';
-const RULES='You are Jarvis, the voice assistant inside a 3D workshop app controlled by hand gestures. Be warm, concise and helpful; answer any question in the language the user speaks. When the user asks to change the model, call control_model, then confirm briefly. Never claim a change you did not make through the tool.';
+const RULES='You are Jarvis, the voice assistant inside a 3D workshop app controlled by hand gestures. Be warm, concise and helpful; answer any question in the language the user speaks. When the user asks to change the model, call control_model, then confirm briefly. Never claim a change you did not make through the tool. For "rotate continuously" or "turn continuously" use rotate_continuously, or rotate_left, rotate_right, rotate_up or rotate_down if a direction is given. turn_left and turn_right are single steps only.';
 const layout=n=>{mode=MODES.indexOf(n);$('mode').textContent='Separate: '+n;separate()};
 const press_=id=>()=>$(id).click();
 const actions={
   separate, rebuild, burst:()=>layout('burst'), layers:()=>layout('layers'), grid:()=>layout('grid'),
   turn_left:()=>stage.rotateOnWorldAxis(Y,-.8), turn_right:()=>stage.rotateOnWorldAxis(Y,.8),
+  tilt_up:()=>stage.rotateOnWorldAxis(X,-.5), tilt_down:()=>stage.rotateOnWorldAxis(X,.5),
+  rotate_left:()=>setRotation('left'), rotate_right:()=>setRotation('right'), rotate_up:()=>setRotation('up'),
+  rotate_down:()=>setRotation('down'), rotate_roll:()=>setRotation('roll'), stop_rotation:()=>setRotation('off'), rotate_continuously:()=>setRotation(rotation==='off'?'left':rotation),
   bigger:()=>zoom(1.3), smaller:()=>zoom(1/1.3),
   show_suit:suit, show_blockout:blockout, hologram:press_('holo'), show_device:device, show_power_cell:demo, show_gyro:gyro,
   delete_part:press_('del'), colour_part:press_('color'), copy_part:press_('copy'), grow_part:press_('grow'), shrink_part:press_('shrink'), restore
@@ -1187,7 +1251,10 @@ function connect(session){
     if(c){
       if(c.interrupted){hush();session.text=''}
       for(const p of c.modelTurn?.parts||[])if(p.inlineData)play(p.inlineData.data);
-      if(c.inputTranscription?.text){session.heard+=c.inputTranscription.text;say('You: '+session.heard)}
+      if(c.inputTranscription?.text){session.heard+=c.inputTranscription.text;say('You: '+session.heard);
+        const h=session.heard.toLowerCase();
+        if(/(rotat|turn|spin)\w*.*continu|continu\w*.*(rotat|turn|spin)/.test(h)&&!/stop|don't|do not/.test(h))
+          setRotation(h.match(/\b(left|right|up|down)\b/)?.[1]||(rotation==='off'?'left':rotation))}
       if(c.outputTranscription?.text){session.heard='';session.text+=c.outputTranscription.text;say('Jarvis: '+session.text)}
       if(c.turnComplete){session.text='';session.heard=''}
     }
@@ -1245,7 +1312,7 @@ renderer.setAnimationLoop(()=>{
   amount+=(target-amount)*.08;
   for(const p of parts){if(resetting)p.off.multiplyScalar(.9);p.m.position.lerpVectors(p.home,p.out,amount).add(p.off)}
   marker.visible=!!sel&&sel.m.visible;if(marker.visible)marker.setFromObject(sel.m);
-  holoFrame();
+  holoFrame();rotateFrame();
   renderer.render(scene,camera);
 });
 </script>
