@@ -446,94 +446,106 @@ function gesture(list){
   draw(list);
 }
 
-// Voice assistant: speech in, Gemini or Claude, speech out
-let apiKey='', history=[];
+// Voice assistant: full-duplex Gemini Live API (mic streams while Jarvis speaks)
+let apiKey='';
 try{apiKey=localStorage.getItem('jarvisKey')||''}catch{}
-const RULES='You are Jarvis, the voice assistant inside a 3D workshop app. Be warm, witty and as helpful as any good AI assistant: answer any question, remember what was said, and give design advice about the project. Speech is read aloud, so no markdown; keep it to 1-3 sentences unless asked for detail. If you do not know what the user is building, ask. If the message is [idle], the user has been quiet: offer one short new idea for their project, or a brief friendly check-in. You cannot see the camera. Reply ONLY with JSON: {"say":"spoken reply in the user\'s language","action":"apart|build|left|right|bigger|smaller|reactor|restore|none"}.';
+const LIVE_URL='wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=';
+const RULES='You are Jarvis, the voice assistant inside a 3D workshop app controlled by hand gestures. Be warm, concise and helpful; answer any question in the language the user speaks. When the user asks to change the model, call control_model, then confirm briefly. Never claim a change you did not make through the tool.';
+const layout=n=>{mode=MODES.indexOf(n);$('mode').textContent='Separate: '+n;separate()};
+const press_=id=>()=>$(id).click();
 const actions={
-  apart:()=>$('apart').click(), build:rebuild,
-  left:()=>stage.rotation.y-=.8, right:()=>stage.rotation.y+=.8,
-  bigger:()=>stage.scale.setScalar(Math.min(stage.scale.x*1.3,2.5)),
-  smaller:()=>stage.scale.setScalar(Math.max(stage.scale.x/1.3,.4)),
-  reactor:demo, restore
+  separate, rebuild, burst:()=>layout('burst'), layers:()=>layout('layers'), grid:()=>layout('grid'),
+  turn_left:()=>stage.rotateOnWorldAxis(Y,-.8), turn_right:()=>stage.rotateOnWorldAxis(Y,.8),
+  bigger:()=>zoom(1.3), smaller:()=>zoom(1/1.3),
+  show_suit:suit, show_device:device, show_power_cell:demo, show_gyro:gyro,
+  delete_part:press_('del'), colour_part:press_('color'), copy_part:press_('copy'), grow_part:press_('grow'), shrink_part:press_('shrink'), restore
 };
-let on=false, rec=null, busy=false, speaking=false, lastActive=Date.now(), guard, current;
-function speak(text){
-  speechSynthesis.cancel();clearTimeout(guard);
-  speaking=true;rec?.abort();say('Jarvis: '+text);
-  const u=current=new SpeechSynthesisUtterance(text);u.lang=navigator.language;
-  const done=()=>{if(u!==current||!speaking)return;clearTimeout(guard);speaking=false;lastActive=Date.now();listen()};
-  u.onend=u.onerror=done;guard=setTimeout(done,4000+text.length*100);
-  speechSynthesis.speak(u);
+let live=null; // {ws, ctx, out, mic, queue, next, text, handle}
+const b64=buf=>btoa(String.fromCharCode(...new Uint8Array(buf)));
+const send=o=>{if(live?.ws?.readyState===1)live.ws.send(JSON.stringify(o))};
+function hush(){live.queue.forEach(n=>n.stop());live.queue.clear();live.next=0}
+function play(data){
+  const bytes=Uint8Array.from(atob(data),c=>c.charCodeAt(0)),pcm=new Int16Array(bytes.buffer),{out,queue}=live;
+  const buf=out.createBuffer(1,pcm.length,24000);buf.getChannelData(0).set(Float32Array.from(pcm,v=>v/32768));
+  const node=out.createBufferSource();node.buffer=buf;node.connect(out.destination);
+  live.next=Math.max(live.next,out.currentTime+.05);node.start(live.next);live.next+=buf.duration;
+  queue.add(node);node.onended=()=>queue.delete(node);
 }
-function listen(){
-  const Rec=window.SpeechRecognition||window.webkitSpeechRecognition;
-  if(!on||speaking||busy||rec||document.hidden)return;
-  rec=new Rec();rec.lang=navigator.language;
-  rec.onresult=e=>{
-    const t=e.results[0][0].transcript;
-    say('You: '+t);handle(t);
+function connect(session){
+  const ws=session.ws=new WebSocket(LIVE_URL+encodeURIComponent(apiKey));
+  session.ready=false;
+  ws.onopen=()=>ws.send(JSON.stringify({setup:{
+    model:'models/gemini-3.8-live',
+    generationConfig:{responseModalities:['AUDIO']},
+    systemInstruction:{parts:[{text:RULES}]},
+    inputAudioTranscription:{},outputAudioTranscription:{},
+    contextWindowCompression:{slidingWindow:{}},
+    sessionResumption:session.handle?{handle:session.handle}:{},
+    tools:[{functionDeclarations:[{name:'control_model',description:'Change the 3D model on screen. Part actions apply to the part the user has selected.',
+      parameters:{type:'OBJECT',properties:{action:{type:'STRING',enum:Object.keys(actions)}},required:['action']}}]}]
+  }}));
+  ws.onmessage=async e=>{
+    const m=JSON.parse(typeof e.data==='string'?e.data:await e.data.text());
+    if(live!==session||ws!==session.ws)return;
+    if(m.setupComplete){
+      session.ready=true;say('Jarvis is listening. Just talk.');
+      if(!session.handle)send({realtimeInput:{text:'Greet me in one short sentence.'}});
+    }
+    if(m.sessionResumptionUpdate?.resumable)session.handle=m.sessionResumptionUpdate.newHandle;
+    const c=m.serverContent;
+    if(c){
+      if(c.interrupted){hush();session.text=''}
+      for(const p of c.modelTurn?.parts||[])if(p.inlineData)play(p.inlineData.data);
+      if(c.inputTranscription?.text){session.heard+=c.inputTranscription.text;say('You: '+session.heard)}
+      if(c.outputTranscription?.text){session.heard='';session.text+=c.outputTranscription.text;say('Jarvis: '+session.text)}
+      if(c.turnComplete){session.text='';session.heard=''}
+    }
+    if(m.toolCall)send({toolResponse:{functionResponses:m.toolCall.functionCalls.map(f=>{
+      const run=actions[f.args?.action];run?.();
+      return {id:f.id,name:f.name,response:{ok:!!run,parts:parts.length,partSelected:!!sel?.m.visible,selectedName:sel?.m.name||''}};
+    })}});
   };
-  rec.onerror=e=>{if(e.error==='not-allowed'){power(false);say('Microphone blocked. Allow it and tap Jarvis on again.')}};
-  rec.onend=()=>{rec=null;setTimeout(listen,300)};
-  try{rec.start()}catch{rec=null}
+  // the server ends long connections; resume the same conversation
+  ws.onclose=e=>{
+    if(live!==session||ws!==session.ws)return;
+    if(session.ready){hush();connect(session)}
+    else{stopLive();say('Jarvis could not connect. '+(e.reason||'Check your API key and internet.'))}
+  };
 }
-function handle(text){
-  if(busy)return;
-  busy=true;lastActive=Date.now();rec?.abort();
-  ask(text).catch(err=>say('Jarvis error: '+err.message)).finally(()=>{busy=false;listen()});
+async function startLive(){
+  const session=live={queue:new Set(),next:0,text:'',heard:'',handle:null};
+  $('talk').textContent='Jarvis off';say('Connecting…');
+  try{
+    session.out=new AudioContext({sampleRate:24000});session.ctx=new AudioContext({sampleRate:16000});
+    session.out.resume();session.ctx.resume();
+    session.mic=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}});
+    const code=`registerProcessor('pcm',class extends AudioWorkletProcessor{
+      constructor(){super();this.b=new Int16Array(640);this.n=0}
+      process([[ch]]){if(ch)for(const v of ch){this.b[this.n++]=Math.max(-1,Math.min(1,v))*32767;
+        if(this.n===640){this.port.postMessage(this.b.slice().buffer);this.n=0}}return true}})`;
+    await session.ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([code],{type:'text/javascript'})));
+    if(live!==session){session.mic.getTracks().forEach(t=>t.stop());return}
+    const tap=new AudioWorkletNode(session.ctx,'pcm');
+    tap.port.onmessage=e=>{if(live===session&&session.ready)send({realtimeInput:{audio:{data:b64(e.data),mimeType:'audio/pcm;rate=16000'}}})};
+    session.ctx.createMediaStreamSource(session.mic).connect(tap);tap.connect(session.ctx.destination);
+    navigator.wakeLock?.request('screen').catch(()=>{});
+    connect(session);
+  }catch(err){if(live===session){stopLive();say('Microphone problem: '+err.message)}}
 }
-function power(state){
-  on=state;$('talk').textContent=on?'Jarvis off':'Jarvis on';
-  if(!on){speaking=false;clearTimeout(guard);rec?.abort();speechSynthesis.cancel()}
+function stopLive(){
+  const s=live;if(!s)return;
+  hush();live=null;$('talk').textContent='Jarvis on';
+  s.ws?.close();s.mic?.getTracks().forEach(t=>t.stop());s.ctx?.close();s.out?.close();
 }
-// an idea or check-in after 3 quiet minutes
-setInterval(()=>{if(on&&!busy&&!speaking&&!document.hidden&&Date.now()-lastActive>180000)handle('[idle]')},15000);
-document.addEventListener('visibilitychange',()=>{if(on&&!document.hidden){navigator.wakeLock?.request('screen').catch(()=>{});listen()}});
-async function post(url,headers,body){
-  const r=await fetch(url,{method:'POST',headers:{'content-type':'application/json',...headers},body:JSON.stringify(body)});
-  const d=await r.json();
-  if(!r.ok)throw Error(d.error?.message||r.status);
-  return d;
-}
-async function ask(text){
-  const msgs=[...history,{role:'user',content:text}];
-  const system=`${RULES} The model on screen has ${parts.length} parts and is ${target?'taken apart':'assembled'}.`;
-  let out;
-  if(apiKey.startsWith('sk-ant-')){
-    const d=await post('https://api.anthropic.com/v1/messages',
-      {'x-api-key':apiKey,'anthropic-version':'2023-06-01','anthropic-dangerous-direct-browser-access':'true'},
-      {model:'claude-haiku-5-5',max_tokens:1000,system,messages:msgs});
-    out=d.content.map(c=>c.text||'').join('');
-  }else{
-    const d=await post('https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent',
-      {'x-goog-api-key':apiKey},
-      {systemInstruction:{parts:[{text:system}]},
-       contents:msgs.map(m=>({role:m.role==='user'?'user':'model',parts:[{text:m.content}]})),
-       generationConfig:{responseMimeType:'application/json'}});
-    out=d.candidates[0].content.parts.map(c=>c.text||'').join('');
-  }
-  const reply=JSON.parse(out.slice(out.indexOf('{'),out.lastIndexOf('}')+1));
-  history=[...msgs,{role:'assistant',content:out}].slice(-12);
-  if(!on)return;
-  actions[reply.action]?.();
-  speak(reply.say);
-}
-$('key').onclick=()=>{apiKey=(prompt('Paste your Gemini or Claude API key')||'').trim();if(!apiKey)return;
-  try{localStorage.setItem('jarvisKey',apiKey)}catch{}
-  if(!on)$('talk').onclick();
+$('key').onclick=()=>{const k=(prompt('Paste your Gemini API key')||'').trim();if(!k)return;
+  apiKey=k;try{localStorage.setItem('jarvisKey',k)}catch{}
+  stopLive();startLive();
 };
-$('start').addEventListener('click',()=>{if(apiKey&&!on)$('talk').onclick()});
+$('start').addEventListener('click',()=>{if(apiKey&&!live)startLive()});
 $('talk').onclick=()=>{
-  if(on){power(false);return say('Jarvis is off.')}
-  if(!(window.SpeechRecognition||window.webkitSpeechRecognition))return say('This browser has no speech recognition. Try Chrome on Android.');
+  if(live){stopLive();return say('Jarvis is off.')}
   if(!apiKey)return say('Tap API key first.');
-  power(true);
-  navigator.wakeLock?.request('screen').catch(()=>{});
-  const h=new Date().getHours(), part=h<12?'morning':h<17?'afternoon':'evening';
-  const hello=`Good ${part}. Jarvis here. Have you had your tea? Good to go? And what are we building today?`;
-  history=[{role:'user',content:'[start]'},{role:'assistant',content:JSON.stringify({say:hello,action:'none'})}];
-  speak(hello);
+  startLive();
 };
 
 let seen=-1;
