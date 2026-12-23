@@ -1,0 +1,28 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{db}/documents {
+    // Put the same UID here as DEVELOPER_UID in auth.js
+    function isDev() { return request.auth != null && request.auth.uid == 'PASTE_YOUR_UID'; }
+    function mine(uid) { return request.auth != null && request.auth.uid == uid; }
+    function counter() { return /databases/$(db)/documents/counters/users; }
+
+    match /users/{uid} {
+      allow read: if mine(uid) || isDev();
+      allow write: if mine(uid);
+    }
+    match /counters/users {
+      allow read: if request.auth != null;
+      allow create: if request.auth != null && request.resource.data.last == 2;
+      allow update: if request.auth != null && request.resource.data.last == resource.data.last + 1;
+    }
+    match /members/{uid} {
+      allow read: if mine(uid) || isDev();
+      allow create, update: if mine(uid) && isDev() && request.resource.data.number == 1;
+      // others: created once, and only with the next number in line
+      allow create: if mine(uid) && !isDev()
+        && request.resource.data.number == getAfter(counter()).data.last
+        && (exists(counter()) ? request.resource.data.number == get(counter()).data.last + 1
+                              : request.resource.data.number == 2);
+    }
+  }
+}
