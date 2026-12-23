@@ -12,7 +12,7 @@
 <canvas id="hud"></canvas>
 <button id="bin" aria-label="Trash bin. Tap to restore the last removed part">🗑️</button>
 <div id="menu" hidden>
- <label>Scan image (AI)<input id="scan" type="file" accept=".png,.jpg,.jpeg,image/png,image/jpeg" hidden></label>
+ <label>Scan image (AI)<input id="aiscan" type="file" accept=".png,.jpg,.jpeg,image/png,image/jpeg" hidden></label>
  <button data-object="cell">Power cell</button>
  <button data-object="gyro">Gyro core</button>
  <button data-object="device">Electromagnetic device</button>
@@ -23,7 +23,7 @@
  <div><button id="objects" aria-expanded="false" aria-controls="menu">Objects</button><h1>Holo Workshop</h1><p id="status">Tap Start camera. Your fingertip is the pointer. Pinch a part to move and twist it. Move or twist an open hand to turn the model. Pinch with both hands to zoom, turn and shift. Show two open palms to separate, two fists to rebuild. Make a fist, then throw it open to bin the selected part.</p></div>
 </header>
 <div id="edit">
- <button id="rotate">Rotate: off</button> <button id="holo">Hologram</button> <button id="mode">Separate: burst</button><button id="color">Colour</button><button id="grow">Bigger</button><button id="shrink">Smaller</button><button id="spin">Turn</button><button id="copy">Copy</button><button id="del">Delete</button><button id="reset">Reset part</button><button id="save">Save .glb</button>
+ <button id="forget">Forget memory</button><button id="signout">Sign out</button> <button id="rotate">Rotate: off</button> <button id="holo">Hologram</button> <button id="mode">Separate: burst</button><button id="color">Colour</button><button id="grow">Bigger</button><button id="shrink">Smaller</button><button id="spin">Turn</button><button id="copy">Copy</button><button id="del">Delete</button><button id="reset">Reset part</button><button id="save">Save .glb</button>
 </div>
 <div id="sources"></div>
 <button id="cube" aria-label="Show options" aria-expanded="false">🧊</button>
@@ -38,6 +38,29 @@
  <button id="key">API key</button>
 </nav>
 <script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}</script>
+<div id="gate">
+ <h1>Jarvis Workshop</h1>
+ <button id="google">Continue with Google</button>
+ <input id="email" type="email" placeholder="Email" autocomplete="email">
+ <input id="password" type="password" placeholder="Password (6+ characters)" autocomplete="current-password">
+ <button id="signin">Sign in</button><button id="signup">Create account</button><button id="forgot">Forgot password</button>
+ <button id="skip" hidden>Continue without login</button>
+ <p id="authMsg" role="status"></p>
+</div>
+<div id="who"></div>
+<div id="consent" hidden>
+ <span>May we use cookies to count your visits and record your email, device type and last visit time?</span>
+ <button id="yes">Allow</button><button id="no">No thanks</button>
+</div>
+<script>
+// Say what went wrong on screen if a file is missing or a script crashes
+function fail(t){const p=document.createElement('p');p.textContent=t;p.style.cssText='position:fixed;z-index:20;left:0;right:0;bottom:0;padding:10px;background:#a3342c;color:#fff';document.body.append(p)}
+addEventListener('error',e=>{
+  if(e.target.tagName==='SCRIPT')fail('Could not load '+e.target.getAttribute('src')+' or a file it needs. Check that script.js, models.js, neural.js and auth.js are all uploaded.');
+  else if(e.message)fail('Error: '+e.message+' (line '+e.lineno+')');
+},true);
+</script>
+<script type="module" src="auth.js"></script>
 <script type="module" src="script.js"></script>
 </body>
 </html>

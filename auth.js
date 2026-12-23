@@ -6,12 +6,11 @@ const DEVELOPER_UID='PASTE_YOUR_UID';
 const V='https://www.gstatic.com/firebasejs/10.12.2/';
 const $=id=>document.getElementById(id);
 const note=t=>$('authMsg').textContent=t;
-const local=['localhost','127.0.0.1'].includes(location.hostname);
 
 async function start(){
   if(firebaseConfig.apiKey==='PASTE_HERE'){
     note('Sign-in is not set up yet: add your Firebase config in auth.js.');
-    if(local){$('skip').hidden=false;$('skip').onclick=()=>$('gate').hidden=true}
+    $('skip').hidden=false;$('skip').onclick=()=>$('gate').hidden=true;
     return;
   }
   const {initializeApp}=await import(V+'firebase-app.js');
